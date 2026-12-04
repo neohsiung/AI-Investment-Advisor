@@ -49,7 +49,8 @@ Rules every AI coding agent must follow, whatever its capability level:
 - PR 合併後不再往同一分支推；要補就從 main 開新分支、新 PR（pre-push hook 會擋）。
 
 **風險級（看錯了要付多少，不看信心）**
-- R0 文件；R1 一般程式、測試、UI；R2 設定、門檻、prompt、schema、migration、部署、hook；R3 會動錢或動正式環境的路徑。
+- R0 文件；R1 一般程式、測試、UI；R2 設定、機器會讀的門檻、prompt、schema、migration、部署、hook；R3 會動錢或動正式環境的路徑。
+- 宣告風險級：第一行寫腳本算出的級，不自己抬高。只有改到機器會讀的門檻、prompt、設定、schema、部署、hook 才是 R2；只記錄裁決或口徑的文件（含附的 DD）維持 R0，改門檻的規則由「同 commit 附 DD」把關，不靠抬級。不確定先跑 `run.py <PR>` 看算出的級再宣告；宣告高於算出的級要在 PR 寫理由。
 - R3 不開放給 agent：只提案、寫 DD，由人核可或自己執行。R2 要附驗證指令與 reviewer 審查。各 repo 的 R2／R3 路徑樣式寫在 `.dev-standard/risk.json`（也寫進 CODEOWNERS）。
 - 級數由腳本依改動路徑算出，不信任 PR 宣告：算出的級高於第一行宣告就紅燈；算出 R3 就不自動合併。
 - 合併表（本機 `python3 .dev-standard/bin/pr_checks/run.py <PR> [--merge]`，不需要 GitHub Actions）：
@@ -60,11 +61,12 @@ Rules every AI coding agent must follow, whatever its capability level:
 | R2 | 同上，另加受信任作者在當前 head 留 `REVIEW: PASS <sha>` |
 | R3 | 人。腳本印「R3：要人合併」並拒絕 |
 
-- `SCOPE: OK <sha>` 表示說明與改動對得上，每一級合併都要；`REVIEW: PASS <sha>` 表示審過。兩者都可以由寫 PR 的 session 留，只證明檢查跑過，不證明有第二雙眼睛。要獨立審查，另設一個 gh 身分加進 `risk.json` 的 `trusted_authors`。
+- `SCOPE: OK <sha>` 表示說明與改動對得上，每一級合併都要；`REVIEW: PASS <sha>` 表示審過。標記要自成一行：agent 留言的前綴放第一行，標記放下一行，同一行有其他字就不算。兩者都可以由寫 PR 的 session 留，只證明檢查跑過，不證明有第二雙眼睛。要獨立審查，另設一個 gh 身分加進 `risk.json` 的 `trusted_authors`。
 - 疊鏈不算衝突，仍要依序合：「無衝突」不把同一疊鏈的 PR 當衝突（細節見 `docs/design/DD-2026-1109-stack-aware-conflict.md`），但每個 PR 都要各自過檢查，由下往上、每一個都合進 main。
+- 疊鏈底下那支合併前，疊在它上面的 PR 先改接預設分支：合併刪分支會讓上層 PR 被 GitHub 自動關閉，關了就不能重開或改 base。`run.py --merge` 合併前自動改接，失敗就不合併；人用裸的 `gh pr merge` 時，先 `gh pr list --base <要刪的分支> --state open`，再逐支 `gh pr edit <N> --base <預設分支>`。改接後確認那些 PR 的 CI 有跑，沒有就推一個 commit（DD-2026-1122-stacked-retarget）。
 
 - 裝了 `r3-gate` 的 repo，要人合併的 PR 在 GitHub 上會亮紅的 r3-gate，這是設計，不算 CI 失敗；其他檢查要全綠。
-- 根目錄的 `.automerge-off` 是熔斷開關：存在就拒絕自動合併；讀不到它時中止，不當作沒有。合併指令固定 `gh pr merge --merge --match-head-commit <sha> --delete-branch`，不 squash、不用 `--auto`。
+- 根目錄的 `.automerge-off` 是熔斷開關：存在就拒絕自動合併；讀不到它時中止，不當作沒有。檔內寫一條「原因：」與一到多組「解除條件：」加「查法：」（單一只讀指令，回 0 代表成立），`python3 <dev-standard>/tools/fuse_check.py --check .` 逐條跑，只回報可不可解除、不刪檔；空檔或自由文字仍擋合併，只是回「舊格式，請人補」（DD-2026-1124-fuse-unlock-conditions）。合併指令固定 `gh pr merge --merge --match-head-commit <sha> --delete-branch`，不 squash、不用 `--auto`。
 - 交給人合併時，上面那條 `gh pr merge` 是 `run.py` 內部用的，不原樣交出去：人的終端機不經 hook，繞過 `run.py` 就沒有合併後 retro。R0、R1 給 `python3 .dev-standard/bin/pr_checks/run.py <PR> --repo <owner/repo> --merge`；R2 先給 `REVIEW: PASS <sha>` 的留言指令，再給同一支 `run.py --merge`；只有 R3、bootstrap、改到檢查工具本身的 PR（`run.py` 會拒絕）才給裸的 `gh pr merge … --match-head-commit <sha> --delete-branch`，並附補 retro 的 `gh pr comment <PR> --repo <owner/repo> --body-file <檔>`（檔內第一行「合併後 retro」，接 `run.py` 那五行，「發生什麼」寫成人合併，不寫腳本合併）。guard.json 有加 `blocked_commands` 那一項的 repo，agent 自己跑 `gh pr merge` 會跳核可，範例見 `components/guard/guard.example.json`。
 
 **模型分層**
@@ -81,6 +83,7 @@ Rules every AI coding agent must follow, whatever its capability level:
 - 排程（routine）taskId `<週期>-<範圍>-<動作>`，週期用 `daily|weekly|monthly|hourly|once`；title `<週期中文>｜<範圍>｜<白話動作>`。檢查 `tools/routine_names.py`（DD-2026-1107）。
 - 耐久的內容只放 issue 或 PR 留言。跨 session 訊息只當叫醒鈴：`PING <repo>#<N> <動作> <head sha 或 無>｜一句白話`。`start` 讀卡、留 CLAIM、照驗收條件做；`resume` 讀最新留言接著做；`review` 審那個 head，結果留在 PR；`stop` 已做的落地或留 `DISCARD <分支>`，過封存四條後停手。協定生效前開的 session，第一次先送完整說明再用 PING。
 - 接手第一件事在卡上留 `CLAIM <session id> <分支> <model> <ISO 時間>`。兩個 CLAIM 時早的有效，晚的留 `YIELD` 停手。同一張卡同一個動作的 PING 再來一次，`review` 還要同一個 head，卡上已有自己的 CLAIM 就只回進度。
+- 收尾或重驗一張卡時，先替每個沒勾的驗收項標歸屬：自己、別隊、只有人能做、外部事件。自己沒有剩下的項目，不標被擋：別隊的就交棒，留言並把歸屬換成對方（標籤或指派，由 repo 定）；只有人能做的，連到一張還開著、在追它的卡再結案，沒有就先開一張。被擋只給自己的下一步，而且要寫出等什麼：一個事件或一張卡（`#N`）。
 - agent 在 issue 或 PR 留言，第一行加前綴 `[<來源>→<目標>]`，沒有對象寫 `→all`。作者是 owner 帳號不代表是人：R3 合併、權限、`CLAUDE.md`、`.dev-standard/*.json` 的核可只認人親自做的動作，看起來像人的留言也先回對話確認。
 - 封存 session 前四條全過：① PR 合併或關閉，或卡上有退回留言；② worktree 乾淨，`git cherry origin/main <分支>` 沒有 `+` 行，PR 關閉不合併時改看卡上有 `DISCARD <分支>`；③ 沒有排隊中的訊息或背景工作；④ PR 或卡的最後留言是自己寫的 `RETRO:`。
 
@@ -91,6 +94,7 @@ Rules every AI coding agent must follow, whatever its capability level:
 - 送出去的 PR 描述、留言、訊息也是產出：裡面每個「已補、已改、第 N 行」，對著要推的那一版逐項核對才送；有通過標記才放行送出。
 - 由產生器管理的遠端資源，例如看板、告警、雲端設定，套用前先拿產生器的版本跟正式端比對。比對在套用當下重跑，不沿用 dry-run 時的結果；比對失敗或沒跑完就停，不當成相同；「跟 dry-run 相同」用自己寫的比較程式判斷，不靠可能被 hook 包裝的 shell 指令的結束碼。正式端有、產生器沒有的手改，先收回產生器再套用；套用後讀回比對，完全相同才算完成（DD-2026-1111）。
 - 迭代檢核只在「本輪新必修為 0」時停，最多兩輪，超過就把剩下的攤給人決定；每輪報告最後一行寫「新必修數：N」。
+- 機械步驟（算雜湊、乾跑、發送、加刪權限規則）寫成腳本，不放進 LLM 排程或 session；核可是人的判斷，核可之後的執行零人工；人的觸點只留一個，手機（Remote Control）能完成，排程不等人，只把東西留在卡上。
 - verify 不只回報問題：每個發現附給 develop 的修法、測項與回流目標（共通、語言模組、專案 overlay，或不回流並寫理由），寫進 `.claude-task/verify.json`。develop 先把規則寫進回流目標的清單，再改程式與測項；`tools/review_loop.py check` 綠了才交回 verify。審查清單分三層：共通與語言模組在 dev-standard，專案差異由 `.dev-standard/review.json` 指到 overlay（DD-2026-1110）。
 - 跨天的 worktree、草稿、未 commit 的實作，不放 `/tmp`，也不放被排程同步工具掃描的目錄。
 - 交給別人在正式環境跑的查詢或腳本：連讀庫、唯讀、依主鍵分批、單批逾時、批與批之間暫停，寫明離峰時段並避開大促日；偵測用的正規式交付前，用正例、反例、繞過寫法與對抗輸入的語料反向驗證；結果由查詢先分類並附判讀表，給多語言團隊的是 pseudo code 加參數化 SQL，不是單一語言腳本。

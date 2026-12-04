@@ -101,6 +101,20 @@ if [ -n "$BIG" ]; then
 $BIG"
 fi
 
+# ── ④b 合併衝突標記 ──────────────────────────────────────────────────────
+# 解衝突時寫檔失敗沒察覺、接著 `git add -u`，標記就跟著合併 commit 進版控（2026-11-26 實測，git 不報錯）。
+# 只認行首 7 個 < 或 > 接空白或行尾；不認 =======，那是 Markdown 標題底線。-I 略過二進位檔。
+MARK=$(staged | while IFS= read -r f; do
+  [ -f "$f" ] || continue
+  git show ":$f" 2>/dev/null | grep -InE '^(<{7}|>{7})( |$)' | head -3 | sed "s|^|  $f:|"
+done)
+if [ -n "$MARK" ]; then
+  fail "以下檔案還有合併衝突標記，衝突沒解完：
+$MARK
+
+解完再 add；不要用 --no-verify 繞過。"
+fi
+
 # ── ⑤ 選用的串接檢查：.githooks/pre-commit.d/ 底下的每個檔（例：denylist-gate 元件裝的 denylist） ──────
 # 目錄不存在＝沒有選用檢查，照過。任何一個回非 0 就整個擋下並沿用它的結束碼；不吞錯、不用 set -e。
 # 只執行「有執行權限、檔名只含小寫英數與 -」的檔：README、.bak、編輯器暫存檔（x~、.swp）不會被當成檢查跑。略過的會在 stderr 說一聲。

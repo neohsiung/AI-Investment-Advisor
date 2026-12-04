@@ -33,6 +33,11 @@ repo 自己的擋（.dev-standard/guard.json，缺的欄位＝不啟用；範例
      改輸出 permissionDecision=ask，跳 Claude Code 的核可視窗（依官方文件 auto 模式也跳、Remote Control 轉送得到；`!` 轉不到。
      手機端尚未實測，見 DD-2026-1104 AC5）。
      同一條指令還碰到任何擋死的規則就擋死；同時在 protected_paths 與 ask_paths 的路徑擋死。碰錢的不要寫成 ask。
+  ⑪ reviewer_only：評審專用路徑（{"paths": [絕對路徑], "allow_agent_types": [agent 型別]}）。只有 hook 事件帶 agent_id（在 subagent 裡）
+     而且 agent_type 在白名單裡的呼叫能碰；其他人 Read／Edit／Write、Grep／Glob（搜尋起點在裡面或是它的祖先、Glob 的絕對 pattern 指進去）
+     一律擋，Bash 指令文字出現那個路徑（含 ~、$HOME、${HOME} 寫法）也擋。路徑要在 repo 外。已知限制：用變數拼路徑、
+     先 cd 進去之後的指令、guard.json 壞掉時的 Read（壞設定讀不到路徑）擋不住。matcher 要含 Grep|Glob，不然這兩個工具不進 guard。
+     來由：litov#783、litov docs/dd-independent-review-v1.md §3。
   secret_extraction: false 可關掉 ③。
   trunk_commit_allowed: true 關掉 ① 的「在 main 上 commit」，只對這個 repo；push main、worktree 基底照擋。給排程器或
      同步工具原位 commit 的本機 repo 用；是 repo 自己的設定，依 commit 作用的那個 repo 的 guard.json 判斷，不看 cwd。
@@ -43,7 +48,7 @@ guard.json 存在但內容壞了（不是合法 JSON、型別不對、缺 patter
   修它請用 `!` 自己改。任何未預期的例外也 exit 2（hook 的 exit 1／逾時都是放行，所以一律走 2）。
 被擋的動作要人做：跳核可視窗的由人按允許；擋死的，回覆裡請使用者在電腦的終端機用 `!` 前綴自己執行。不要繞路。
 安裝：.claude/settings.json 的 hooks.PreToolUse（sync.py wire 會幫你掛）：
-  {"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read", "hooks": [{"type": "command",
+  {"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob", "hooks": [{"type": "command",
    "command": "python3 \\"$CLAUDE_PROJECT_DIR\\"/.claude/hooks/guard.py"}]}
 只用標準函式庫、相容 python 3.9。
 """
@@ -206,6 +211,23 @@ def validate_config(cfg: dict) -> None:
                 raise ValueError(f"private_egress.paths 要是相對 repo 根目錄的目錄，不接受 {p!r}")
 
 
+def validate_reviewer_only(ro, root: str) -> None:
+    if not isinstance(ro, dict):
+        raise ValueError("reviewer_only 必須是物件")
+    paths = _strs(ro.get("paths"), "reviewer_only.paths")
+    types = _strs(ro.get("allow_agent_types"), "reviewer_only.allow_agent_types")
+    if not paths or not types:
+        raise ValueError("reviewer_only.paths 與 allow_agent_types 都不能是空的")
+    rroot = os.path.realpath(root) if root else ""
+    for p in paths:
+        full = os.path.expanduser(p)
+        if not os.path.isabs(full):
+            raise ValueError(f"reviewer_only.paths 要是絕對路徑（可用 ~），不接受 {p!r}")
+        rp = os.path.realpath(full)
+        if rroot and (rp == rroot or rp.startswith(rroot + os.sep)):
+            raise ValueError(f"reviewer_only.paths 要在 repo 外，{p!r} 在 repo 裡")
+
+
 def load_config(root: str) -> dict:
     """沒有檔案＝沒有設定；有檔案卻壞了（JSON、型別、必備鍵、regex）＝擋（回傳 {"__error__": 原因}）。"""
     p = os.path.join(root, ".dev-standard", "guard.json")
@@ -217,6 +239,8 @@ def load_config(root: str) -> dict:
         if not isinstance(cfg, dict):
             raise ValueError("最外層必須是物件")
         validate_config(cfg)
+        if "reviewer_only" in cfg:
+            validate_reviewer_only(cfg["reviewer_only"], root)
         return cfg
     except (OSError, ValueError) as e:
         return {"__error__": f"{p} 讀不了或內容不合法：{e}"}
@@ -1266,6 +1290,91 @@ def check_file(tool: str, path: str, root: str, cfg: dict) -> None:
             ask(f"{tool} {rel}（ask_paths）")
 
 
+def _under(path: str, base: str) -> bool:
+    return path == base or path.startswith(base.rstrip(os.sep) + os.sep)
+
+
+def _under_ci(path: str, base: str) -> bool:
+    """path 在 base 底下，大小寫不分的檔案系統（macOS 預設）也算。兩邊都存在就往上逐層用 samefile 比（以檔案系統為準，
+    分大小寫的系統上不同名的兄弟不會被誤判）；任一邊不存在（例如要新建的檔）退回小寫比對，寧可多擋。"""
+    if _under(path, base):
+        return True
+    if os.path.exists(path) and os.path.exists(base):
+        cur = path
+        while True:
+            try:
+                if os.path.samefile(cur, base):
+                    return True
+            except OSError:
+                pass
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            cur = parent
+    return _under(path.lower(), base.lower())
+
+
+def reviewer_paths(cfg: dict) -> list:
+    return [os.path.realpath(os.path.expanduser(p)) for p in (cfg.get("reviewer_only") or {}).get("paths", [])]
+
+
+def reviewer_allowed(ev: dict, cfg: dict) -> bool:
+    """只有在 subagent 裡（帶 agent_id）而且型別在白名單的呼叫才放行；主 session 用 --agent 開也只帶 agent_type，不算。"""
+    types = (cfg.get("reviewer_only") or {}).get("allow_agent_types", [])
+    return bool(ev.get("agent_id")) and ev.get("agent_type") in types
+
+
+def reviewer_hit(tool: str, inp: dict, cwd: str, cfg: dict):
+    """回傳碰到的評審專用路徑，沒碰到回 None。純函式，不看是誰呼叫。"""
+    privs = reviewer_paths(cfg)
+    if not privs:
+        return None
+
+    def norm(p):
+        p = os.path.expanduser(p)
+        return os.path.realpath(p if os.path.isabs(p) else os.path.join(cwd, p))
+
+    if tool == "Bash":
+        cmd = inp.get("command", "") or ""
+        home = os.path.realpath(os.path.expanduser("~"))
+        for r in privs:
+            forms = {r}
+            if _under(r, home) and r != home:
+                rest = os.path.relpath(r, home)
+                forms |= {f"~/{rest}", f"$HOME/{rest}", f"${{HOME}}/{rest}"}
+            raw = os.path.expanduser("~")
+            if raw != home and _under(r, home):
+                forms.add(os.path.join(raw, os.path.relpath(r, home)))
+            if any(re.search(re.escape(f) + r"(?![\w.-])", cmd, re.IGNORECASE) for f in forms):   # scenarios-other 不算 scenarios
+                return r
+        return None
+    hits = []
+    if tool in ("Read", "Edit", "Write", "MultiEdit", "NotebookEdit"):
+        p = inp.get("file_path") or inp.get("notebook_path") or ""
+        if p:
+            hits = [(norm(p), False)]
+    elif tool in ("Grep", "Glob"):
+        hits = [(norm(inp.get("path") or cwd), True)]
+        pat = inp.get("pattern") or ""
+        if tool == "Glob" and os.path.isabs(os.path.expanduser(pat)):
+            fixed = re.split(r"[*?\[{]", os.path.expanduser(pat), maxsplit=1)[0]
+            hits.append((norm(fixed.rstrip(os.sep) or os.sep), True))
+    for p, search in hits:
+        for r in privs:
+            if _under_ci(p, r) or (search and _under_ci(r, p)):   # 搜尋起點是祖先也會掃進去
+                return r
+    return None
+
+
+def check_reviewer_only(tool: str, inp: dict, ev: dict, cwd: str, cfg: dict) -> None:
+    if not cfg.get("reviewer_only") or reviewer_allowed(ev, cfg):
+        return
+    r = reviewer_hit(tool, inp, cwd, cfg)
+    if r:
+        block(f"{tool} 碰到評審專用路徑 {r}（reviewer_only）",
+              "這個目錄只給 " + "、".join(cfg["reviewer_only"]["allow_agent_types"]) + " subagent 讀；要看內容請派那個 agent，不要繞路")
+
+
 def ask_path_hit(path: str, root: str, cfg: dict):
     """寫入 path 是否落在 ask_paths（相對 repo 根目錄）；只在 protected_hit 沒擋死之後才問。"""
     rel = os.path.relpath(os.path.realpath(path), os.path.realpath(root)).replace(os.sep, "/")
@@ -1296,6 +1405,7 @@ def _main() -> int:
         block(cfg["__error__"], "請使用者用 `!` 自己修好 .dev-standard/guard.json；在那之前除了 Read 所有動作都擋，免得保護靜默失效")
     REPO_ROOT = root
     configure(cfg)
+    check_reviewer_only(tool, inp, ev, cwd, cfg)
     if tool == "Bash":
         check_bash(inp.get("command", ""), cwd, root, cfg)
     else:

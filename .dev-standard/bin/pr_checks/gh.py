@@ -3,6 +3,7 @@
 
 整個套件只有這個檔起子行程，且只有四處：`_run`（gh）、`_git_head`（唯讀的 `git rev-parse HEAD`）、`_git`（準備 base checkout 的 fetch／worktree）與 `run_classifier`（risk.json 指定的 argv）。
 `_run` 只放行固定形狀的子命令（唯讀的 pr view／pr list／api GET，與合併、留言各一種），其餘一律丟 GhError：
+另有 `pr edit N --base <預設分支>`，只在合併前把疊在上面的 PR 改接，沒有別的用途。
 合併永遠是 `pr merge N --merge --match-head-commit <40 位 sha> --delete-branch`，沒有 --squash、沒有 --auto。
 任何一次 gh 失敗都丟例外（run.py 轉成非 0），不會變成「通過」。
 """
@@ -32,6 +33,7 @@ SHAPES = {
     ("pr", "merge"): (1, {"--merge": False, "--match-head-commit": True, "--delete-branch": False, "--repo": True},
                       ("--merge", "--match-head-commit", "--delete-branch")),
     ("pr", "comment"): (1, {"--body": True, "--repo": True}, ("--body",)),
+    ("pr", "edit"): (1, {"--base": True, "--repo": True}, ("--base",)),   # 只為疊鏈改接：合併刪分支前把上層 PR 的 base 改成預設分支
     ("api", None): (1, {"--paginate": False, "--jq": True}, ()),
 }
 
@@ -73,6 +75,8 @@ def _validate(args):
         raise GhError("PR 編號必須是數字")
     if key == ("pr", "merge") and not SHA40.match(str(seen["--match-head-commit"])):
         raise GhError("--match-head-commit 必須是完整 40 位小寫 sha")
+    if key == ("pr", "edit") and (not str(seen["--base"]) or str(seen["--base"]).startswith("-")):
+        raise GhError("--base 必須是分支名")
     if key == ("api", None) and pos[0].startswith("-"):
         raise GhError("gh api 第一個參數必須是端點")
 
@@ -360,6 +364,20 @@ def fetch(number, repo=None, ci_mode=False, cfg=None, local_automerge_off=False,
 
 def merge(number, sha, repo=None):
     _run(["pr", "merge", str(number), "--merge", "--match-head-commit", sha, "--delete-branch"] + (["--repo", repo] if repo else []))
+
+
+def stacked_children(number, head_ref, repo=None):
+    """開著、base 是本 PR head 分支的 PR 編號（含 draft）。合併帶 --delete-branch 會刪掉這條分支，
+    GitHub 會把這些 PR 自動關閉，而且關了就不能重開或改 base，所以要在合併前改接。每次現查，不沿用先前的清單。"""
+    lcmd = ["pr", "list", "--state", "open", "--limit", str(LIST_LIMIT), "--json", "number,baseRefName"] + (["--repo", repo] if repo else [])
+    opens = json.loads(_run(lcmd).stdout)
+    if len(opens) >= LIST_LIMIT:
+        raise GhError(f"開著的 PR 達 {LIST_LIMIT} 筆上限，無法確認有沒有疊在上面的 PR")
+    return [o["number"] for o in opens if o["baseRefName"] == head_ref and o["number"] != number]
+
+
+def retarget(number, base, repo=None):
+    _run(["pr", "edit", str(number), "--base", base] + (["--repo", repo] if repo else []))
 
 
 def comment(number, body, repo=None):
