@@ -130,6 +130,16 @@ def main(argv=None) -> int:
         print("可合併。要合併請加 --merge；會執行：" + " ".join(cmd))
         return 0
     try:
+        kids = gh.stacked_children(pr.number, pr.head_ref, a.repo)
+        for k in kids:
+            gh.retarget(k, pr.default_branch, a.repo)
+            print(f"已把疊在上面的 #{k} 改接 {pr.default_branch}（合併會刪掉 {pr.head_ref}，不先改接它會被自動關閉）")
+    except gh.GhError as e:
+        print(f"合併前改接疊在上面的 PR 失敗，沒有合併：{e}", file=sys.stderr)
+        return 2
+    if kids:
+        print("提醒：改接後那些 PR 的 CI 可能不會自動觸發，用 `gh pr checks <PR>` 確認；沒有的話推一個 commit 觸發。")
+    try:
         gh.merge(pr.number, pr.head_sha, a.repo)
     except gh.GhError as e:
         print(f"合併失敗：{e}", file=sys.stderr)

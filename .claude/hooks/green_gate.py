@@ -12,7 +12,8 @@ agent 想結束這一回合時，這支跑 green.sh：
            （同一單元修三次不好，問題在計畫，loop 看不見計畫；systemMessage 只給人看，agent 看不到）
   計數綁 session_id：上一個 session 留下的計數不會讓新 session 的第一次紅就放行
   green.sh 被改過 ⇒ 擋一次，要求 agent 在回覆裡跟使用者說明改了什麼驗收條件
-           （改弱驗收條件＝把紅燈的開關交給被驗的人）
+           （改弱驗收條件＝把紅燈的開關交給被驗的人）；換任務時先跑舊的、全綠才歸檔到 done/
+           每次都把當下的 green.sh 存成 green.sh.prev，換檔時舊的才跑得了
   沒有 green.sh ⇒ 放行（不是每個 session 都是開發任務）
 
 green.sh 的慣例輸出（給 agent 看的單元式回報；不是強制）：
@@ -30,6 +31,7 @@ import subprocess
 import sys
 
 TASK_DIR = ".claude-task"
+PREV_NAME = "green.sh.prev"
 MAX_ATTEMPTS = 3
 GREEN_TIMEOUT_S = int(os.environ.get("GREEN_GATE_TIMEOUT_S", "900"))   # env 只給測試縮短
 TAIL_LINES = 40
@@ -79,10 +81,18 @@ def main() -> int:
     att_path = os.path.join(td, "attempts")
     old_sha = _read(os.path.join(td, "green.sha"))
     _write(os.path.join(td, "green.sha"), sha)
+    prev = os.path.join(td, PREV_NAME)                            # 上一次看到的 green.sh：換檔時舊的已被蓋掉，靠這份才跑得了
     if old_sha and old_sha != sha:
         _write(att_path, json.dumps({"session": sid, "n": 0}))
+        if os.path.isfile(prev):
+            old = (f"換成另一個任務的驗收時，先跑舊的那份 `bash .claude-task/{PREV_NAME}` 確認全綠，"
+                   f"再把它移到 .claude-task/done/，說明裡寫舊的跑出什麼。")
+        else:
+            old = "換成另一個任務的驗收時，舊的那份已被蓋掉、沒有副本，說明裡照實寫「舊的沒跑」，不寫結果。"
         feedback(f"驗收條件 green.sh 被改過（{old_sha} → {sha}）。在回覆裡跟使用者說明改了哪條檢查、為什麼；"
-                 f"改弱驗收條件要使用者同意。說明完再結束。")
+                 f"改弱驗收條件要使用者同意。{old}說明完再結束。")
+    with open(green, "rb") as src, open(prev, "wb") as dst:
+        dst.write(src.read())
     p = subprocess.Popen(["bash", green], cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          start_new_session=True)
     try:

@@ -74,9 +74,22 @@ def has_marker(pr: PR, kind: str) -> bool:
     return False
 
 
+def misplaced_hint(pr: PR, kind: str) -> str:
+    """受信任作者留了 `<kind>` 但不在行首（例如前面有 `[ops→all]` 前綴）時回提示，否則回空字串。
+
+    只用在 has_marker 已經找不到的時候，讓作者知道是格式錯，不是沒留。不改變判定。
+    """
+    for author, text in pr.comments:
+        if author not in pr.trusted:
+            continue
+        if any(kind in line and not line.startswith(kind) for line in text.splitlines()):
+            return f"；偵測到不在行首的 `{kind}`，標記要單獨一行（前面不能有前綴、引用符號或其他字）"
+    return ""
+
+
 def check_scope(pr):
     ok = has_marker(pr, "SCOPE: OK")
-    return Result("1-範圍相符", ok, "" if ok else f"缺 `SCOPE: OK {pr.head_sha[:8]}` 留言（說明與改動對得上，head 變了要重留）")
+    return Result("1-範圍相符", ok, "" if ok else f"缺 `SCOPE: OK {pr.head_sha[:8]}` 留言（說明與改動對得上，head 變了要重留）" + misplaced_hint(pr, "SCOPE: OK"))
 
 
 def check_risk(pr):
@@ -165,7 +178,7 @@ def check_r2_review(pr):
     if risk.ORDER.index(effective(pr)) < 2:
         return Result("R2-reviewer", True, "非 R2，不需要")
     ok = has_marker(pr, "REVIEW: PASS")
-    return Result("R2-reviewer", ok, "" if ok else f"R2 缺受信任作者的 `REVIEW: PASS {pr.head_sha[:8]}` 留言")
+    return Result("R2-reviewer", ok, "" if ok else f"R2 缺受信任作者的 `REVIEW: PASS {pr.head_sha[:8]}` 留言" + misplaced_hint(pr, "REVIEW: PASS"))
 
 
 def run_all(pr: PR, ci_mode: bool = False):

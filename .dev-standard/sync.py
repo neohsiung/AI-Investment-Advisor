@@ -23,6 +23,15 @@
                                                                               .git/info/exclude；建 guard.json 骨架；origin 在 GitHub 就把 hooks 元件的 pre-push 寫到
                                                                               .git/hooks/pre-push（本機檔）。規則由全域 ~/.claude 帶，hook 由全域 settings.json 掛
 
+single-source 版面（litov#909 B1，選用）：config 加 "layout": "single-source" 再 update。精簡版只留在 agents_file 的 DEV-STANDARD 區塊；
+shims 裡的 CLAUDE.md 改成第一行 `@AGENTS.md`（區塊拿掉，CLAUDE.md 自己的 overlay 留著）；其他 shim（GEMINI.md、.cursorrules…）沒有 @ 匯入，照舊帶區塊；
+repo 內 .dev-standard/STANDARD.md 的 AGENT-RULES 區塊換成一行說明。PINNED 另記 upstream_sha256（status 用）與 rules_sha256（check 驗 agents_file 的區塊）。
+沒寫 layout 就是舊版面，行為不變；影子導入不適用。agents_file 本身是 CLAUDE.md 時不匯入自己。
+  python3 <dev-standard>/tools/sync.py update --dry-run --from <dev-standard> --repo <路徑>
+                                                                              什麼都不寫：印規則檔的 unified diff、行數合計，以及 CLAUDE.md 展開 @ 匯入後
+                                                                              「重複而移除／新增可見／遺失」三項。render 也有 --dry-run。要用上游這支，別用 repo 內舊的 .dev-standard/sync.py
+                                                                              （舊版不認 --dry-run，會真的寫）
+
 --from 省略時依序看 $DEV_STANDARD、~/.claude/.dev-standard/source.local.json 的 dev_standard；都沒有就報錯。
 
 repo 的設定在 .dev-standard/config.json：
@@ -367,6 +376,60 @@ def with_block(text: str, gen: str) -> str:
     return gen + ("\n" + text if text else "")
 
 
+LAYOUT_SINGLE = "single-source"
+RULES_PLACEHOLDER = "（精簡版只放在 AGENTS.md 的 DEV-STANDARD 區塊；正本在 dev-standard 的 STANDARD.md。）\n"
+
+
+def is_single(cfg: dict) -> bool:
+    """config 的 "layout": "single-source"：精簡版只在 agents_file，CLAUDE.md 只 @ 匯入。沒寫就是舊版面（三份）。影子導入不適用。"""
+    return cfg.get("layout") == LAYOUT_SINGLE and not is_shadow(cfg)
+
+
+def strip_rules(std: str) -> str:
+    """single-source 的 repo 內複本：AGENT-RULES 區塊換成一行說明，其餘原樣。"""
+    return SRC_RE.sub(lambda _m: "<!-- AGENT-RULES:BEGIN -->\n" + RULES_PLACEHOLDER + "<!-- AGENT-RULES:END -->", std, count=1)
+
+
+def import_shims(cfg: dict) -> list:
+    """single-source 時改成 @ 匯入的 shim：只有 CLAUDE.md（Claude Code 才有 @ 匯入）；agents_file 自己就是 CLAUDE.md 時不匯入自己。"""
+    if not is_single(cfg):
+        return []
+    return [s for s in cfg.get("shims", []) if Path(s).name == "CLAUDE.md" and s != cfg["agents_file"]]
+
+
+def import_line(rel: str, cfg: dict) -> str:
+    return "@" + os.path.relpath(cfg["agents_file"], str(Path(rel).parent) or ".")
+
+
+def with_import(text: str, line: str) -> str:
+    """拿掉產生的區塊（舊版面留下的），並讓第一個非空行是匯入行；其餘（CLAUDE.md 自己的 overlay）不動。"""
+    had_block = bool(GEN_RE.search(text))
+    body = GEN_RE.sub("", text)
+    if had_block:
+        body = re.sub(r"\n{3,}", "\n\n", body)
+    body = body.lstrip("\n")
+    lines = body.split("\n", 1)
+    if lines[0] == line:
+        return body
+    return line + "\n\n" + body if body else line + "\n"
+
+
+def current_block(text: str):
+    """目前檔案裡產生區塊的規則本文（不含標記與說明行）；沒有區塊回 None。"""
+    m = GEN_RE.search(text)
+    if not m:
+        return None
+    parts = m.group(1).split("\n", 1)
+    return parts[1] if len(parts) == 2 else None
+
+
+def trusted_block(repo: Path):
+    """single-source 沒有 STANDARD.md 可讀區塊：以 agents_file 裡的區塊為正本，並用 PINNED 的 rules_sha256 驗它沒被手改。"""
+    blk = current_block(_read(repo / load_config(repo)["agents_file"]))
+    want = pinned(repo).get("rules_sha256")
+    return blk if blk is not None and want and _sha(blk) == want else None
+
+
 def overlay_headings(text: str) -> list:
     outside = GEN_RE.sub("", text)
     return [h for _lvl, h in HEADING_RE.findall(outside)]
@@ -383,14 +446,27 @@ def targets(repo: Path, cfg: dict) -> list:
     return [cfg["agents_file"], *cfg.get("shims", [])]
 
 
-def compute(repo: Path) -> tuple:
-    """回傳 (每個目標檔的新內容, 版本)。不寫檔。"""
+def compute(repo: Path, block=None, std=None, version=None) -> tuple:
+    """回傳 (每個目標檔的新內容, 版本)。不寫檔。block／std／version 給了就用給的（update 與 --dry-run 用），沒給就讀 repo 內的複本與 PINNED。"""
     cfg = load_config(repo)
-    std = _read(repo / VENDOR_DIR / "STANDARD.md")
-    if not std:
-        raise SystemExit(f"{repo / VENDOR_DIR / 'STANDARD.md'} 不存在：先跑 update --from <dev-standard>")
-    version = pinned(repo).get("version", "0.0.0")
-    gen = render_block(agent_block(std), version)
+    if version is None:
+        version = pinned(repo).get("version", "0.0.0")
+    if is_single(cfg):
+        if block is None:
+            block = trusted_block(repo)
+        if block is None:
+            raise SystemExit(f"{cfg['agents_file']} 的 DEV-STANDARD 區塊不見了或與 PINNED 的 rules_sha256 不符"
+                             "（被手改？）：跑 update --from <dev-standard>")
+    else:
+        if std is None:
+            std = _read(repo / VENDOR_DIR / "STANDARD.md")
+            if not std:
+                raise SystemExit(f"{repo / VENDOR_DIR / 'STANDARD.md'} 不存在：先跑 update --from <dev-standard>")
+        if RULES_PLACEHOLDER in std:
+            raise SystemExit("repo 內的 STANDARD.md 是 single-source 版（沒有精簡版），但 config 沒有 \"layout\": \"single-source\"：跑 update --from <dev-standard>")
+        block = agent_block(std)
+    gen = render_block(block, version)
+    imports = set(import_shims(cfg))
     out = {}
     for rel in targets(repo, cfg):
         # shim 不存在就跳過（有些 repo 把各家規則檔 gitignore，新 clone 上沒有）；
@@ -398,12 +474,14 @@ def compute(repo: Path) -> tuple:
         if rel != cfg["agents_file"] and not (repo / rel).exists() and not cfg.get("create_missing_shims"):
             continue
         cur = _read(repo / rel)
-        out[rel] = (cur, with_block(cur, gen))
+        out[rel] = (cur, with_import(cur, import_line(rel, cfg)) if rel in imports else with_block(cur, gen))
     return out, version
 
 
-def cmd_render(repo: Path) -> int:
-    out, version = compute(repo)
+def cmd_render(repo: Path, block=None, dry_run: bool = False) -> int:
+    out, version = compute(repo, block=block)
+    if dry_run and not is_shadow(load_config(repo)):
+        return print_plan(repo, dict(out))
     if is_shadow(load_config(repo)):
         print(f"dev-standard v{version}：影子導入，規則由全域帶，不在本 repo 產生區塊")
         return 0
@@ -418,7 +496,76 @@ def cmd_render(repo: Path) -> int:
     return 0
 
 
-def cmd_update(repo: Path, src: Path, adopt: bool = False) -> int:
+def expand_imports(texts: dict, entry: str, depth: int = 0) -> list:
+    """Claude Code 讀 entry 時實際看到的行：獨占一行的 @路徑 展開成那個檔的內容（遞迴，最深 5 層）；檔不在就留原行。"""
+    out = []
+    for line in texts.get(entry, "").split("\n"):
+        t = line.strip()
+        if t.startswith("@") and len(t) > 1 and " " not in t and depth < 5 and t[1:] in texts:
+            out += expand_imports(texts, t[1:], depth + 1)
+        else:
+            out.append(line)
+    return out
+
+
+def rules_seen_summary(before: dict, after: dict, entry: str = "CLAUDE.md") -> list:
+    """entry 展開後的規則文字，前後各算一次：重複而移除、新增可見、遺失（行數，空行不算）。"""
+    from collections import Counter
+    cb = Counter(l for l in expand_imports(before, entry) if l.strip())
+    ca = Counter(l for l in expand_imports(after, entry) if l.strip())
+    lost = [l for l in cb if l not in ca]
+    new = [l for l in ca if l not in cb]
+    dup = sum(max(0, cb[l] - ca[l]) for l in cb if l in ca)
+    lines = [f"{entry} 展開 @ 匯入後，Claude Code 讀到的規則文字（不含全域 ~/.claude/CLAUDE.md，兩邊都一樣）：",
+             f"  重複而移除：{dup} 行", f"  新增可見：{sum(ca[l] for l in new)} 行", f"  遺失：{sum(cb[l] for l in lost)} 行"]
+    for tag, group in (("新增可見", new), ("遺失", lost)):
+        for l in group[:60]:
+            lines.append(f"    [{tag}] {l}")
+        if len(group) > 60:
+            lines.append(f"    [{tag}] …還有 {len(group) - 60} 種行，沒列")
+    return lines
+
+
+def print_plan(repo: Path, planned: dict, entry: str = "CLAUDE.md") -> int:
+    """planned: {相對路徑: (現況, 新內容)}。印 unified diff（整份複本只印行數）與三項摘要，什麼都不寫。"""
+    changed = 0
+    for rel, (cur, new) in planned.items():
+        if cur == new:
+            continue
+        changed += 1
+        if rel.startswith(VENDOR_DIR + "/"):
+            print(f"{rel}：{len(cur.splitlines())} → {len(new.splitlines())} 行（不印全文）")
+            continue
+        sys.stdout.writelines(difflib.unified_diff(cur.splitlines(True), new.splitlines(True), f"a/{rel}", f"b/{rel}"))
+    print(f"[dry-run] {repo.resolve()}：" + ("沒有要改的檔" if not changed else f"{changed} 個檔會變動；以上沒有寫入任何檔"))
+    before = {r: c for r, (c, _n) in planned.items()}
+    after = {r: n for r, (_c, n) in planned.items()}
+    for r in ("AGENTS.md", entry):
+        before.setdefault(r, _read(repo / r))
+        after.setdefault(r, before[r])
+    tb, ta = (sum(len(c.splitlines()) for c in d.values()) for d in (before, after))
+    print(f"repo 內規則檔（AGENTS.md、shim、.dev-standard/STANDARD.md）行數合計：{tb} → {ta}")
+    print("\n".join(rules_seen_summary(before, after, entry)))
+    print("[dry-run] 只比對規則檔與釘版本；元件（hooks、ci 等）不在內。要完整預覽請用上游的 "
+          "<dev-standard>/tools/sync.py 帶 --repo，不要用 repo 內舊的 .dev-standard/sync.py（舊版不認 --dry-run，會真的寫）")
+    return 0
+
+
+def cmd_dry_run(repo: Path, std: str, version: str) -> int:
+    cfg = load_config(repo)
+    if is_shadow(cfg):
+        print("[dry-run] 影子導入：規則由全域帶，本 repo 沒有規則檔會變動")
+        return 0
+    single = is_single(cfg)
+    block = agent_block(std)
+    out, _v = compute(repo, block=block, std=std, version=version) if not single else compute(repo, block=block, version=version)
+    planned = dict(out)
+    vendored = strip_rules(std) if single else std
+    planned[f"{VENDOR_DIR}/STANDARD.md"] = (_read(repo / VENDOR_DIR / "STANDARD.md"), vendored)
+    return print_plan(repo, planned)
+
+
+def cmd_update(repo: Path, src: Path, adopt: bool = False, dry_run: bool = False) -> int:
     src = src.expanduser().resolve()
     std = _read(src / "STANDARD.md")
     if not std:
@@ -429,9 +576,12 @@ def cmd_update(repo: Path, src: Path, adopt: bool = False) -> int:
     me = Path(__file__).resolve()
     if upstream.is_file() and me != upstream.resolve() and _read(me) != _read(upstream):
         print(f"這份 sync.py 與上游不同，改用上游 {upstream} 執行 update")
-        args = [sys.executable, str(upstream), "update", "--from", str(src)] + (["--adopt"] if adopt else [])
+        args = [sys.executable, str(upstream), "update", "--from", str(src)] + (["--adopt"] if adopt else []) \
+            + (["--dry-run"] if dry_run else [])
         return subprocess.run(args, cwd=str(repo)).returncode
     version = _read(src / "VERSION").strip() or "0.0.0"
+    if dry_run:
+        return cmd_dry_run(repo, std, version)
     vd = repo / VENDOR_DIR
     old_pin = pinned(repo)
     # 先驗證所有元件再動手：未知元件、壞 manifest 不會留下寫一半的狀態
@@ -459,9 +609,13 @@ def cmd_update(repo: Path, src: Path, adopt: bool = False) -> int:
         print(f"--adopt：{len(conflicts)} 個檔已備份到 {bd.relative_to(repo)}（不要 commit 它）：" + "、".join(conflicts))
     vd.mkdir(exist_ok=True)
     old = old_pin.get("version")
-    (vd / "STANDARD.md").write_text(std, encoding="utf-8")
+    single = is_single(cfg)
+    vendored = strip_rules(std) if single else std              # single-source：repo 內的複本不收精簡版
+    (vd / "STANDARD.md").write_text(vendored, encoding="utf-8")
     shutil.copyfile(src / "tools" / "sync.py", vd / "sync.py")
-    pin = {"version": version, "sha256": _sha(std)}
+    pin = {"version": version, "sha256": _sha(vendored)}
+    if single:
+        pin.update({"layout": LAYOUT_SINGLE, "upstream_sha256": _sha(std), "rules_sha256": _sha(agent_block(std))})
     if (repo / TEMPLATES_REL).exists():              # check 用它抓「改了 templates.json 卻沒重跑 update」
         pin["templates_sha256"] = _sha_bytes((repo / TEMPLATES_REL).read_bytes())
     comp_pins = write_components(repo, files, configs, old_pin)
@@ -471,7 +625,7 @@ def cmd_update(repo: Path, src: Path, adopt: bool = False) -> int:
     if not (vd / "config.json").exists():
         (vd / "config.json").write_text(json.dumps(DEFAULT_CONFIG, indent=2) + "\n", encoding="utf-8")
     print(f"釘版本：{old or '（無）'} → {version}")
-    rc = cmd_render(repo)
+    rc = cmd_render(repo, block=agent_block(std) if single else None)
     if is_shadow(cfg):
         for e in shadow_setup(repo, src, version):
             print("錯誤：" + e, file=sys.stderr)
@@ -661,7 +815,7 @@ def cmd_shadow(repo: Path, src: Path) -> int:
 
 HOOKS_PATH = ".githooks"
 SETTINGS_REL = ".claude/settings.json"
-GUARD_MATCHER = "Bash|Edit|Write|MultiEdit|NotebookEdit|Read"
+GUARD_MATCHER = "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob"
 # 元件 → (settings.json 的事件, 要掛的 entry, 用來辨識「已經掛了」的檔名)。順序固定，輸出才穩定。
 SETTINGS_WIRES = {
     "guard": ("PreToolUse", {"matcher": GUARD_MATCHER, "hooks": [
@@ -709,6 +863,17 @@ def _has_hook(groups: list, marker: str) -> bool:
     return False
 
 
+def _groups_with(groups: list, marker: str) -> list:
+    return [g for g in groups if isinstance(g, dict)
+            and any(isinstance(h, dict) and marker in str(h.get("command", "")) for h in g.get("hooks", []))]
+
+
+def stale_matcher(groups: list, entry: dict, marker: str) -> list:
+    """已掛的 entry 裡 matcher 和現行不同的，回它們目前的值。entry 沒有 matcher 的元件不比對。"""
+    want = entry.get("matcher")
+    return [] if want is None else [g.get("matcher") for g in _groups_with(groups, marker) if g.get("matcher") != want]
+
+
 def merge_settings(data: dict, names: list, wires: dict = None) -> dict:
     """把 names 列的元件需要的 hook entry 併進 data：既有的 entry 與順序都保留，已經掛了的不重複，新的接在該事件的最後。"""
     wires = SETTINGS_WIRES if wires is None else wires
@@ -717,7 +882,12 @@ def merge_settings(data: dict, names: list, wires: dict = None) -> dict:
         if name not in wires:
             continue
         event, entry, marker = wires[name]
-        if _has_hook(_event_groups(out, event), marker):
+        groups = _event_groups(out, event)
+        if _has_hook(groups, marker):
+            want = entry.get("matcher")
+            if want is not None:                       # 已掛但 matcher 舊（例：guard 補了 Grep|Glob）：只更新 matcher，其他欄位不動
+                for g in _groups_with(groups, marker):
+                    g["matcher"] = want
             continue
         out.setdefault("hooks", {}).setdefault(event, []).append(json.loads(json.dumps(entry)))
     return out
@@ -772,8 +942,13 @@ def wiring_gaps(repo: Path, local: bool = True) -> list:
     for name in names:
         if name in SETTINGS_WIRES:
             event, _entry, marker = SETTINGS_WIRES[name]
-            if not _has_hook(_event_groups(data, event), marker):
+            groups = _event_groups(data, event)
+            if not _has_hook(groups, marker):
                 gaps.append(f"未掛載：{SETTINGS_REL} 的 hooks.{event} 沒有 {marker}（元件 {name}）；跑 sync.py wire")
+            elif stale_matcher(groups, _entry, marker):
+                gaps.append(f"matcher 過期：{SETTINGS_REL} 的 hooks.{event} 掛著 {marker}，matcher 是 "
+                            f"{stale_matcher(groups, _entry, marker)[0]!r}，現行是 {_entry['matcher']!r}"
+                            f"（舊的缺工具，那些呼叫不進 guard）；跑 sync.py wire")
     return gaps
 
 
@@ -956,7 +1131,11 @@ def cmd_check(repo: Path, local: bool = True) -> int:
     elif _sha(std) != pin.get("sha256"):
         errors.append(".dev-standard/STANDARD.md 被手改過（sha 與 PINNED 不符）。規則要改在 dev-standard，再 update")
     if not errors:
-        out, _v = compute(repo)
+        try:
+            out, _v = compute(repo)
+        except SystemExit as e:
+            out = {}
+            errors.append(str(e))
         stale = [rel for rel, (cur, new) in out.items() if cur != new]
         if stale:
             errors.append("區塊過期或被手改：" + ", ".join(stale) + "（跑 sync.py render）")
@@ -983,7 +1162,7 @@ def cmd_status(repo: Path, src: Path) -> int:
     up_v = _read(src / "VERSION").strip()
     up_sha = _sha(_read(src / "STANDARD.md"))
     pin = pinned(repo)
-    if pin.get("sha256") == up_sha:
+    if pin.get("upstream_sha256", pin.get("sha256")) == up_sha:      # single-source 的複本不是上游全文，另釘上游 sha
         print(f"跟上游一致（v{up_v}）")
         return 0
     print(f"落後上游：本 repo v{pin.get('version')}，上游 v{up_v}。跑 update --from {src} 並看 CHANGELOG")
@@ -1059,7 +1238,7 @@ def main(argv: list) -> int:
     repo = Path(opt("--repo") or ".")
     repo = find_repo(repo)
     if cmd == "render":
-        return cmd_render(repo)
+        return cmd_render(repo, dry_run="--dry-run" in rest)
     if cmd == "check":
         return cmd_check(repo, local="--no-local" not in rest)
     if cmd == "wire":
@@ -1070,7 +1249,7 @@ def main(argv: list) -> int:
             print(f"dev-standard：{src}（來自 {how}）", file=sys.stderr)
         if cmd == "shadow":
             return cmd_shadow(repo, Path(src))
-        return cmd_update(repo, Path(src), adopt="--adopt" in rest) if cmd == "update" else cmd_status(repo, Path(src))
+        return cmd_update(repo, Path(src), adopt="--adopt" in rest, dry_run="--dry-run" in rest) if cmd == "update" else cmd_status(repo, Path(src))
     print(__doc__)
     return 2
 
